@@ -460,17 +460,21 @@
       this.lastAlarmTime = 0; this.lastPickupTime = 0; this.pickupCombo = 0; this.lastHitTime = 0;
     }
     init() {
-      if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return;
-      this.ctx = new AC();
-      this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = this.muted ? 0 : this.volume;
-      this.masterGain.connect(this.ctx.destination);
-      const sr = this.ctx.sampleRate, len = Math.floor(sr * 1.5);
-      this.noiseBuffer = this.ctx.createBuffer(1, len, sr);
-      const d = this.noiseBuffer.getChannelData(0);
-      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      try {
+        if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {}); return; }
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        this.ctx = new AC();
+        this.masterGain = this.ctx.createGain();
+        this.masterGain.gain.value = this.muted ? 0 : this.volume;
+        this.masterGain.connect(this.ctx.destination);
+        const sr = this.ctx.sampleRate, len = Math.floor(sr * 1.5);
+        this.noiseBuffer = this.ctx.createBuffer(1, len, sr);
+        const d = this.noiseBuffer.getChannelData(0);
+        for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      } catch (e) {
+        this.ctx = null;
+      }
     }
     setVolume(v) {
       this.volume = clamp(v, 0, 1);
@@ -1302,14 +1306,22 @@
       window.addEventListener('resize', () => this.resize());
     }
     resize() {
-      this.width = window.innerWidth; this.height = window.innerHeight;
+      this.width = window.innerWidth || document.documentElement.clientWidth || 0;
+      this.height = window.innerHeight || document.documentElement.clientHeight || 0;
       this.dpr = Math.min(window.devicePixelRatio || 1, 2);
-      this.canvas.width = Math.floor(this.width * this.dpr);
-      this.canvas.height = Math.floor(this.height * this.dpr);
+      if (this.width > 0 && this.height > 0) {
+        this.canvas.width = Math.floor(this.width * this.dpr);
+        this.canvas.height = Math.floor(this.height * this.dpr);
+      }
     }
     render(game) {
+      const curW = window.innerWidth || document.documentElement.clientWidth || 0;
+      const curH = window.innerHeight || document.documentElement.clientHeight || 0;
+      const curDpr = Math.min(window.devicePixelRatio || 1, 2);
+      if (curW !== this.width || curH !== this.height || curDpr !== this.dpr) this.resize();
       const ctx = this.ctx, w = this.width, h = this.height;
-      ctx.save(); ctx.scale(this.dpr, this.dpr);
+      if (!ctx || w <= 0 || h <= 0) return;
+      ctx.save(); ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
 
       const bg = ctx.createRadialGradient(w * 0.5, h * 0.5, 40, w * 0.5, h * 0.5, Math.max(w, h) * 0.8);
       bg.addColorStop(0, '#091126'); bg.addColorStop(0.65, '#050918'); bg.addColorStop(1, '#02040b');
@@ -1739,7 +1751,7 @@
       this.buildMode = null; this.hoveredTurret = null;
       this.wave = 0; this.score = 0; this.kills = 0; this.totalDamage = 0; this.combo = 0; this.maxCombo = 0; this.comboTimer = 0;
       this.dpsBucketDamage = 0; this.dpsBucketTimer = 0; this.dpsHistory = []; this.toastTimer = 0;
-      this.lastFrameTime = performance.now();
+      this.lastFrameTime = null;
 
       this._initTitleAmbient(); this._bindUI(); this._bindInput();
       requestAnimationFrame(t => this._loop(t));
@@ -2177,7 +2189,8 @@
       for (const t of this.turrets) {
         if (t.type === 'cryo') t.angle += dt * 1.4;
         else if (this.enemies.length) {
-          const tg = this.enemies[Math.floor(this.time * 0.35) % this.enemies.length];
+          const idx = ((Math.floor(this.time * 0.35) % this.enemies.length) + this.enemies.length) % this.enemies.length;
+          const tg = this.enemies[idx];
           t.angle = Math.atan2(tg.y - t.y, tg.x - t.x); t.cooldownTimer -= dt;
           if (t.cooldownTimer <= 0) {
             t.cooldownTimer = t.type === 'railgun' ? 2.6 : 0.65;
@@ -2222,23 +2235,31 @@
       });
     }
     _loop(now) {
-      const rawDt = Math.min((now - this.lastFrameTime) / 1000, CONFIG.MAX_DT);
-      this.lastFrameTime = now; this.time += rawDt;
-      if (this.hitStopCooldown > 0) this.hitStopCooldown -= rawDt;
-      if (this.toastTimer > 0) { this.toastTimer -= rawDt; if (this.toastTimer <= 0) document.getElementById('waveToast').classList.remove('show'); }
-      if (this.shakeMag > 0.1) {
-        this.shakeOffsetX = (Math.random() * 2 - 1) * this.shakeMag;
-        this.shakeOffsetY = (Math.random() * 2 - 1) * this.shakeMag;
-        this.shakeMag *= Math.pow(0.84, rawDt * 60);
-      } else { this.shakeMag = 0; this.shakeOffsetX = 0; this.shakeOffsetY = 0; }
-      if (this.state === 'TITLE') this._updateTitleAmbient(rawDt);
-      else if (this.state === 'PLAYING') { if (this.hitStopTimer > 0) this.hitStopTimer -= rawDt; else this._updatePlaying(rawDt); }
-      this.renderer.render(this);
-      requestAnimationFrame(t => this._loop(t));
+      try {
+        if (this.lastFrameTime === null) this.lastFrameTime = now;
+        const rawDt = clamp((now - this.lastFrameTime) / 1000, 0, CONFIG.MAX_DT);
+        this.lastFrameTime = now; this.time += rawDt;
+        if (this.hitStopCooldown > 0) this.hitStopCooldown -= rawDt;
+        if (this.toastTimer > 0) { this.toastTimer -= rawDt; if (this.toastTimer <= 0) document.getElementById('waveToast').classList.remove('show'); }
+        if (this.shakeMag > 0.1) {
+          this.shakeOffsetX = (Math.random() * 2 - 1) * this.shakeMag;
+          this.shakeOffsetY = (Math.random() * 2 - 1) * this.shakeMag;
+          this.shakeMag *= Math.pow(0.84, rawDt * 60);
+        } else { this.shakeMag = 0; this.shakeOffsetX = 0; this.shakeOffsetY = 0; }
+        if (this.state === 'TITLE') this._updateTitleAmbient(rawDt);
+        else if (this.state === 'PLAYING') { if (this.hitStopTimer > 0) this.hitStopTimer -= rawDt; else this._updatePlaying(rawDt); }
+        this.renderer.render(this);
+      } catch (err) {
+        console.error('[NEON BASTION] loop error:', err);
+      } finally {
+        requestAnimationFrame(t => this._loop(t));
+      }
     }
   }
 
-  window.addEventListener('DOMContentLoaded', () => { window.__NEON_BASTION__ = new Game(); });
+  const boot = () => { if (!window.__NEON_BASTION__) window.__NEON_BASTION__ = new Game(); };
+  if (document.readyState === 'loading') window.addEventListener('DOMContentLoaded', boot);
+  else boot();
 })();
 </script>
 </body>
